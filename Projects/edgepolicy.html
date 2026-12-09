@@ -14,7 +14,7 @@
       color: #242a30;
       font: 1rem/1.7 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
-    main { max-width: 54rem; margin: auto; padding: 4rem 1.5rem; }
+    main { max-width: 64rem; margin: auto; padding: 4rem 1.5rem; }
     header { padding-bottom: 1.5rem; border-bottom: 2px solid #242a30; }
     h1, h2 { color: #172126; line-height: 1.2; }
     h1 { margin: 0 0 1rem; font-size: clamp(2rem, 5vw, 2.75rem); letter-spacing: -.035em; }
@@ -22,8 +22,11 @@
     p { margin: 0 0 1rem; }
     header p { margin: 0; color: #505a63; }
     section { padding-top: 2rem; }
+    h3 { margin: 1.5rem 0 .75rem; font-size: 1.1rem; line-height: 1.4; }
     ul, ol { padding-left: 1.5rem; margin: 0 0 1rem; }
     li + li { margin-top: .65rem; }
+    dt { font-weight: 650; }
+    dd { margin: .25rem 0 1rem; }
     code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .88em; }
     :not(pre) > code { overflow-wrap: anywhere; background: #edf0ee; padding: .1em .3em; border-radius: .2rem; }
     figure { min-width: 0; margin: 1.25rem 0; }
@@ -39,13 +42,27 @@
       line-height: 1.7;
       tab-size: 2;
     }
-    pre:focus-visible { outline: 3px solid #197363; outline-offset: 4px; }
+    pre:focus-visible, .scroll-region:focus-visible { outline: 3px solid #197363; outline-offset: 4px; }
     figcaption { margin-top: .75rem; color: #505a63; font-size: .9rem; }
-    @media (max-width: 40rem) { main { padding: 2rem 1rem; } }
+    .trace-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+    .trace-pair figure { margin: 0; }
+    .trace-pair pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .scroll-region { overflow-x: auto; margin: 1.5rem 0; }
+    table { border-collapse: collapse; width: 100%; min-width: 40rem; font-size: .9rem; }
+    caption { text-align: left; font-weight: 650; margin-bottom: .75rem; }
+    th, td { padding: .65rem .75rem; border-bottom: 1px solid #d7deda; text-align: left; }
+    thead { background: #edf0ee; }
+    tbody th { font-weight: 500; }
+    @media (max-width: 40rem) {
+      main { padding: 2rem 1rem; }
+      .trace-pair { grid-template-columns: 1fr; }
+    }
     @media print {
       body { background: white; }
       main { max-width: none; padding: 0; }
       pre { white-space: pre-wrap; overflow-wrap: anywhere; background: white; color: black; }
+      .trace-pair { grid-template-columns: 1fr; }
+      table { min-width: 0; }
     }
   </style>
 </head>
@@ -73,7 +90,8 @@
       </section>
 
       <section id="architecture" aria-labelledby="architecture-heading">
-        <h2 id="architecture-heading">Architecture and invariants</h2>
+        <h2 id="architecture-heading">Architecture, consequences, and alternatives</h2>
+        <p>The assignment specifies this check order and the following policy rules:</p>
         <ol>
           <li>
             <strong>Rate limit:</strong> Each IP has an independent token bucket.
@@ -95,42 +113,106 @@
           </li>
         </ol>
         <p>
-          <strong>Evaluation stops at the first failure.</strong> A token remains spent
-          when a later ownership or schema check rejects the request. Rate limiting
-          runs first so excessive traffic is rejected before those later checks.
+          <strong>Policy ordering.</strong> The assignment requires rate limiting before
+          authentication and schema validation, with evaluation stopping at the first
+          failure. Requests that pass the rate gate consume a token even if a later
+          check rejects them. This bounds repeated invalid attempts before later checks
+          run, but users sharing an IP also share the effect of those rejected requests.
+          Authenticating first could support limits keyed by account, at the cost of
+          doing authentication work before throttling those attempts.
         </p>
         <p>
-          Bucket state is held in memory for the process lifetime. This keeps state
-          management simple, but the bucket map grows as new client IPs appear.
+          <strong>State ownership.</strong> The assignment requires an independent
+          bucket per IP; the starter provides the process-local map that stores those
+          buckets. This makes the evaluator straightforward to inspect, but clients
+          behind the same public IP share an allowance. Separate processes would
+          maintain separate limits. A shared store could coordinate limits across
+          processes, introducing I/O and coordination costs. The current map also
+          grows as new IPs appear.
+        </p>
+        <p>
+          <strong>Execution model.</strong> The supplied driver evaluates requests
+          sequentially, so this implementation does not coordinate concurrent bucket
+          updates. A concurrent request processor would need safe map access and
+          atomic bucket creation, refill, and token consumption for each IP. Per-IP
+          locking is one possible approach; a concurrent map alone would not make
+          updates to a bucket's mutable fields atomic.
         </p>
       </section>
 
       <section id="verification" aria-labelledby="verification-heading">
-        <h2 id="verification-heading">Verification and diagnosed edge case</h2>
+        <h2 id="verification-heading">Verification and debugging</h2>
         <p>
           I verified the implementation against the five supplied traces:
           <code>clean</code>, <code>ratelimit</code>, <code>bola</code>,
           <code>schema</code>, and <code>mixed</code>. Compilation used
           <code>-Xlint:all -Werror</code>.
         </p>
-        <p>
-          During implementation, I corrected a path-validation bug that accessed
-          <code>routes[1]</code> before confirming a second segment existed. Checking
-          length first through short-circuit evaluation makes a path such as
-          <code>/users</code> return <code>UNKNOWN_ROUTE</code> instead of risking an
-          array-index exception.
-        </p>
+        <h3>Null-body failure in an earlier draft</h3>
+        <dl>
+          <dt>Input that reproduces the failure</dt>
+          <dd>
+            A direct call to <code>validateSchema("GET", "/users/alice", null)</code>.
+            GET with a null body is valid under the assignment. The trace parser
+            substitutes <code>"-"</code> for omitted bodies, so a direct method test
+            is needed to exercise an actual Java null.
+          </dd>
+          <dt>Faulting statement</dt>
+          <dd>
+            The earlier draft initialized
+            <code>boolean body_exists = !body.isEmpty();</code> before checking the
+            method. This threw <code>NullPointerException</code> before the later GET
+            branch could reach its <code>body == null</code> check.
+          </dd>
+          <dt>Change</dt>
+          <dd>
+            The corrected method handles GET first with
+            <code>body == null || body.isEmpty() || "-".equals(body)</code>.
+            Short-circuit evaluation skips <code>isEmpty()</code> for a null body.
+            The POST branch rejects null before parsing the body.
+          </dd>
+          <dt>Regression protection</dt>
+          <dd>
+            <code>EdgePolicySchemaRegressionTest</code> directly checks that GET with
+            null returns true and POST with null returns false. An unexpected exception
+            fails the test. Seven checks also distinguish empty, missing-marker,
+            nonempty GET, and valid POST bodies. Reintroducing the earlier
+            initialization in an isolated copy makes the GET-null check fail with
+            <code>NullPointerException</code>.
+          </dd>
+        </dl>
+        <h3>Run the regression checks</h3>
+        <p>From the project directory, with the test source in <code>tests/</code>:</p>
+        <pre tabindex="0" aria-label="Commands to compile and run the schema regression checks"><code>mkdir -p build/regression
+javac -Xlint:all -Werror -d build/regression Main.java EdgePolicy.java tests/EdgePolicySchemaRegressionTest.java
+java -cp build/regression EdgePolicySchemaRegressionTest</code></pre>
       </section>
 
       <section id="evidence" aria-labelledby="evidence-heading">
-        <h2 id="evidence-heading">Terminal trace</h2>
+        <h2 id="evidence-heading">Trace input, output, and token accounting</h2>
         <p>
-          In <code>mixed.trace</code>, one IP fails ownership and schema checks, then
-          exhausts its allowance. A second IP succeeds using its own bucket.
+          The supplied <code>mixed.trace</code> configures a capacity of
+          <strong>2 tokens</strong> and a refill rate of <strong>1 token/second</strong>.
+          Request timestamps are in milliseconds. One IP fails ownership and schema
+          checks, then exhausts its allowance; a second IP succeeds using its own bucket.
         </p>
-        <!-- Evidence slot: replace this pre block with an img or SVG and update
-             the caption if a diagram or terminal screenshot is preferred. -->
-        <figure aria-labelledby="trace-caption">
+        <!-- Evidence slot: these figures can be replaced with a trace screenshot
+             or diagram. Keep the configuration, timestamps, and captions. -->
+        <div class="trace-pair">
+          <figure aria-labelledby="input-caption">
+            <pre tabindex="0" aria-label="Configuration and requests from mixed.trace"><code>BUCKET 2 1.0
+TOKEN tok_alice alice user
+TOKEN tok_bob bob user
+
+REQ 1000 10.0.0.9 tok_alice GET /users/bob/profile
+REQ 1010 10.0.0.9 tok_alice POST /orders/alice item=bad&lt;script&gt;;amount=1
+REQ 1020 10.0.0.9 tok_alice GET /users/alice/profile
+REQ 1030 10.0.0.2 tok_bob POST /orders/bob item=router;amount=3</code></pre>
+            <figcaption id="input-caption">
+              Configuration and all four requests from the supplied trace; comments omitted.
+            </figcaption>
+          </figure>
+          <figure aria-labelledby="trace-caption">
           <pre tabindex="0" aria-label="Terminal output from the mixed request trace"><code>$ java Main test_tr/mixed.trace
 DENY req=0 ip=10.0.0.9 method=GET path=/users/bob/profile status=403 reason=BOLA_FORBIDDEN
 DENY req=1 ip=10.0.0.9 method=POST path=/orders/alice status=400 reason=SCHEMA_INVALID
@@ -141,7 +223,34 @@ STATS total=4 allowed=1 denied=3 rate_limited=1 auth_denied=1 schema_denied=1</c
             Four requests: one allowed and three denied. The output demonstrates
             check ordering and independent per-IP allowances.
           </figcaption>
-        </figure>
+          </figure>
+        </div>
+        <div class="scroll-region" role="region" aria-labelledby="accounting-caption" tabindex="0">
+          <table>
+            <caption id="accounting-caption">Token balances at the rate-limit stage (rounded to three decimals)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Request</th>
+                <th scope="col">Time (ms)</th>
+                <th scope="col">IP</th>
+                <th scope="col">After refill</th>
+                <th scope="col">After rate check</th>
+                <th scope="col">Final status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">0</th><td>1000</td><td>10.0.0.9</td><td>2.000</td><td>1.000</td><td>403</td></tr>
+              <tr><th scope="row">1</th><td>1010</td><td>10.0.0.9</td><td>1.010</td><td>0.010</td><td>400</td></tr>
+              <tr><th scope="row">2</th><td>1020</td><td>10.0.0.9</td><td>0.020</td><td>0.020</td><td>429</td></tr>
+              <tr><th scope="row">3</th><td>1030</td><td>10.0.0.2</td><td>2.000</td><td>1.000</td><td>200</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Each 10 ms gap for <code>10.0.0.9</code> adds 0.010 tokens. The first two
+          requests each spend one token despite later rejection. The third has only
+          0.020 tokens and spends none. The newly seen <code>10.0.0.2</code> starts full.
+        </p>
       </section>
 
       <section id="next-step" aria-labelledby="next-step-heading">
